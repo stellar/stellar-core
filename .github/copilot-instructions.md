@@ -25,7 +25,9 @@ ALWAYS limit noisy test output with `--ll fatal -r simple --disable-dots`
 ALWAYS abort tests on first failure with `--abort`
 ALWAYS run build and test commands from the top-level directory of the repo.
 ALWAYS run build and test commands with ` 2>&1 | tail -N` to limit output.
+ALWAYS notice if you are in a workspace with an adjacent build dir like ../core-build and if so, do your builds there (out-of-tree builds).
 NEVER build from subdirectories, nor pass paths to make or other commands.
+NEVER build from source dir if there's an out-of-tree build adjacent.
 NEVER run cargo manually.
 
 ```sh
