@@ -656,6 +656,14 @@ AX_COMPARE_VERSION([${RUSTC_VERSION}],[ge],[1.57],[],[
 AC_ARG_VAR(RUSTC)
 AC_ARG_VAR([RUSTC_WRAPPER], [rustc wrapper executable (for example, sccache)])
 
+# Capture configure-time RUST_PROFILE and SOROBAN_JOBS under separate names
+# rather than AC_SUBST'ing them directly, so make-time environment overrides
+# (e.g. `RUST_PROFILE=dev make`) still take precedence over configure defaults.
+CONFIGURED_RUST_PROFILE="$RUST_PROFILE"
+CONFIGURED_SOROBAN_JOBS="$SOROBAN_JOBS"
+AC_SUBST([CONFIGURED_RUST_PROFILE])
+AC_SUBST([CONFIGURED_SOROBAN_JOBS])
+
 # Need this to pass through ccache/sccache for xdrpp, libsodium
 esc() {
     out=
