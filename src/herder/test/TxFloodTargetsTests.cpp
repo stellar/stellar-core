@@ -228,9 +228,7 @@ int64_t
 appliedTxs(Application::pointer const& app)
 {
     return static_cast<int64_t>(
-        app->getMetrics()
-            .NewCounter({"ledger", "apply", "success"})
-            .count());
+        app->getMetrics().NewCounter({"ledger", "apply", "success"}).count());
 }
 }
 
@@ -238,9 +236,8 @@ TEST_CASE("transactions go to the round leaders only",
           "[herder][tx-flood-targets][simulation]")
 {
     // 4 validators, every node connected to every other one.
-    auto simulation =
-        Topologies::core(4, 0.75, sha256(getTestConfig().NETWORK_PASSPHRASE),
-                         acceleratedConfig);
+    auto simulation = Topologies::core(
+        4, 0.75, sha256(getTestConfig().NETWORK_PASSPHRASE), acceleratedConfig);
     simulation->startAllNodes();
     auto nodes = simulation->getNodes();
 
@@ -307,9 +304,8 @@ TEST_CASE("transactions go to the round leaders only",
         }
         auto const next =
             nodes[0]->getLedgerManager().getLastClosedLedgerNum() + 1;
-        simulation->crankUntil(
-            [&]() { return allClosed(nodes, next); },
-            std::chrono::seconds(60), false);
+        simulation->crankUntil([&]() { return allClosed(nodes, next); },
+                               std::chrono::seconds(60), false);
     }
     REQUIRE(submitted < NUM_ACCOUNTS - 1);
 
@@ -374,9 +370,8 @@ TEST_CASE("transactions go to the round leaders only",
     // Nothing is sent twice to a peer within the test's run time (60 s
     // between sends), so every body sent is one body received.
     REQUIRE(after.mDirectRecv == after.mDirectSent);
-    REQUIRE(after.mDirectSent <=
-            static_cast<int64_t>(submitted) * (TARGET_LEADERS + 1) *
-                (ledgers + 1));
+    REQUIRE(after.mDirectSent <= static_cast<int64_t>(submitted) *
+                                     (TARGET_LEADERS + 1) * (ledgers + 1));
 
     // Every target list a node sent to its overlay during the run is what
     // the schedule gives for the state the node was in: two nodes, and a
@@ -388,8 +383,7 @@ TEST_CASE("transactions go to the round leaders only",
     TermPredictions predictions;
     for (auto const& app : nodes)
     {
-        for (auto const& update :
-             herderOf(app).mTxFloodTargetHistoryForTesting)
+        for (auto const& update : herderOf(app).mTxFloodTargetHistoryForTesting)
         {
             if (!update.targets)
             {
@@ -411,8 +405,7 @@ TEST_CASE("transactions go to the round leaders only",
             }
         }
         auto const p = checkTermPredictions(
-            herderOf(app).mTxFloodTargetHistoryForTesting,
-            validatorsOf(nodes));
+            herderOf(app).mTxFloodTargetHistoryForTesting, validatorsOf(nodes));
         predictions.mRight += p.mRight;
         predictions.mWrong += p.mWrong;
         predictions.mWrongWithoutForfeit += p.mWrongWithoutForfeit;
@@ -548,9 +541,8 @@ TEST_CASE("transactions are included while a leader is down",
                                      keys[1].getPublicKey());
     simulation->startAllNodes();
     auto nodes = simulation->getNodes();
-    simulation->crankUntil(
-        [&]() { return allClosed(nodes, 4); },
-        std::chrono::seconds(300), false);
+    simulation->crankUntil([&]() { return allClosed(nodes, 4); },
+                           std::chrono::seconds(300), false);
 
     auto const appliedBefore = appliedTxs(nodes[0]);
     int submitted = 0;
@@ -573,8 +565,7 @@ TEST_CASE("transactions are included while a leader is down",
     // 10 ledgers with transactions. Then ledgers without any, until the
     // dead node led a round 1: an empty ledger ends its leader's term, and
     // the dead node is the next slot's first leader half of the time.
-    for (int batch = 0; batch < 60 && (batch < 10 || !sawLaterRound());
-         ++batch)
+    for (int batch = 0; batch < 60 && (batch < 10 || !sawLaterRound()); ++batch)
     {
         for (size_t n = 0; batch < 10 && n < nodes.size(); ++n)
         {
@@ -607,8 +598,7 @@ TEST_CASE("transactions are included while a leader is down",
     TermPredictions predictions;
     for (auto const& app : nodes)
     {
-        for (auto const& update :
-             herderOf(app).mTxFloodTargetHistoryForTesting)
+        for (auto const& update : herderOf(app).mTxFloodTargetHistoryForTesting)
         {
             if (!update.targets)
             {
@@ -708,7 +698,8 @@ TEST_CASE("no transaction is included twice in overlay-only mode",
     uint32_t missed = 0;
     uint32_t lastSeq = nodes[0]->getLedgerManager().getLastClosedLedgerNum();
     auto record = [&]() {
-        auto const& lcl = nodes[0]->getLedgerManager().getLastClosedLedgerHeader();
+        auto const& lcl =
+            nodes[0]->getLedgerManager().getLastClosedLedgerHeader();
         if (lcl.header.ledgerSeq == lastSeq)
         {
             return;
@@ -755,7 +746,8 @@ TEST_CASE("no transaction is included twice in overlay-only mode",
     }
     bool const completed = loadDone();
     // A few more ledgers: a late copy is included by whoever leads next.
-    auto const last = nodes[0]->getLedgerManager().getLastClosedLedgerNum() + 12;
+    auto const last =
+        nodes[0]->getLedgerManager().getLastClosedLedgerNum() + 12;
     deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
     while (!allClosed(nodes, last) &&
            std::chrono::steady_clock::now() < deadline)
@@ -879,9 +871,9 @@ TEST_CASE("a node checks a transaction before it sends it on",
         }
         SECTION("or it times out")
         {
-            clock.setCurrentVirtualTime(
-                clock.now() + HerderImpl::LOCAL_TX_PENDING_TIMEOUT -
-                std::chrono::seconds(1));
+            clock.setCurrentVirtualTime(clock.now() +
+                                        HerderImpl::LOCAL_TX_PENDING_TIMEOUT -
+                                        std::chrono::seconds(1));
             REQUIRE(submit(tx2) == TxSubmitStatus::TX_STATUS_TRY_AGAIN_LATER);
             clock.setCurrentVirtualTime(clock.now() + std::chrono::seconds(1));
             REQUIRE(submit(tx2) == TxSubmitStatus::TX_STATUS_PENDING);
@@ -913,15 +905,15 @@ TEST_CASE("a node checks a transaction before it sends it on",
         }
         SECTION("fee too low")
         {
-            auto tx = transactionFromOperations(
-                *app, a.getSecretKey(), a.nextSequenceNumber(),
-                {payment(b, 100)}, 1);
+            auto tx = transactionFromOperations(*app, a.getSecretKey(),
+                                                a.nextSequenceNumber(),
+                                                {payment(b, 100)}, 1);
             expectInvalid(tx);
         }
         SECTION("no such account")
         {
-            auto tx = transactionFromOperations(
-                *app, getAccount("ghost"), 1, {payment(b, 100)});
+            auto tx = transactionFromOperations(*app, getAccount("ghost"), 1,
+                                                {payment(b, 100)});
             expectInvalid(tx);
         }
         // A refused transaction does not block its account.

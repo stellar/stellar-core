@@ -10,10 +10,10 @@ mod pending_requests;
 mod tx_buffer;
 pub(crate) mod tx_router;
 mod txset;
+pub mod txset_coded;
 pub(crate) mod txset_encoding;
 pub(crate) mod txset_push;
 mod txset_store;
-pub mod txset_coded;
 pub mod txset_tree;
 
 pub use inv_batcher::InvBatcher;

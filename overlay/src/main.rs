@@ -20,10 +20,10 @@ use tracing::{debug, error, info, warn};
 use libp2p::identity::Keypair as Libp2pKeypair;
 use libp2p::{Multiaddr, PeerId};
 use stellar_overlay::config::Config;
+use stellar_overlay::flood::txset_tree::{TreeConfig, TreeMode, MAX_TREE_NODES};
 use stellar_overlay::flood::{
     CachedTxSet, Hash256, TxSetCache, TxSetData, TxSetStore, UnclaimedSetBudget,
 };
-use stellar_overlay::flood::txset_tree::{TreeConfig, TreeMode, MAX_TREE_NODES};
 use stellar_overlay::integrated::{Overlay, OverlayHandle};
 use stellar_overlay::ipc::{CoreIpc, Message, MessageType};
 use stellar_overlay::libp2p_overlay::{
@@ -1480,7 +1480,9 @@ impl App {
                     return true;
                 };
                 match &targets {
-                    Some(nodes) => debug!("TX_TARGETS: {} validators get transactions", nodes.len()),
+                    Some(nodes) => {
+                        debug!("TX_TARGETS: {} validators get transactions", nodes.len())
+                    }
                     None => debug!("TX_TARGETS: every peer gets transactions"),
                 }
                 if self.libp2p_handle.set_tx_targets(targets) {
@@ -2572,7 +2574,10 @@ mod tests {
         );
         // "Everyone", with or without a list.
         assert_eq!(parse_tx_targets(&tx_targets_payload(true, &[])), Some(None));
-        assert_eq!(parse_tx_targets(&tx_targets_payload(true, &[a])), Some(None));
+        assert_eq!(
+            parse_tx_targets(&tx_targets_payload(true, &[a])),
+            Some(None)
+        );
         // An empty list is a list: nobody else gets the transactions.
         assert_eq!(
             parse_tx_targets(&tx_targets_payload(false, &[])),

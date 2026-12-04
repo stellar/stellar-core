@@ -189,9 +189,7 @@ impl<P: Copy + Eq + Hash> TxRouter<P> {
             generation: 0,
             ledgers: 0,
             direct: lru::LruCache::new(std::num::NonZeroUsize::new(MAX_DIRECT_TXS).unwrap()),
-            finalized: lru::LruCache::new(
-                std::num::NonZeroUsize::new(MAX_FINALIZED_TXS).unwrap(),
-            ),
+            finalized: lru::LruCache::new(std::num::NonZeroUsize::new(MAX_FINALIZED_TXS).unwrap()),
         }
     }
 
@@ -469,7 +467,11 @@ impl<P: Copy + Eq + Hash> TxRouter<P> {
                 let mut held_back = false;
                 let mut next_due = now + RESEND_INTERVAL;
                 for peer in peers {
-                    let sent_at = entry.sent.iter().find(|(p, _)| p == peer).map(|(_, at)| *at);
+                    let sent_at = entry
+                        .sent
+                        .iter()
+                        .find(|(p, _)| p == peer)
+                        .map(|(_, at)| *at);
                     match sent_at {
                         Some(at) if now.saturating_duration_since(at) < RESEND_INTERVAL => {
                             next_due = next_due.min(at + RESEND_INTERVAL);
@@ -689,7 +691,10 @@ mod tests {
         assert!(router.is_direct());
         let now = Instant::now();
         let a = tx(1);
-        assert_eq!(direct_hashes(&router.add_local(a.clone(), now), P1), vec![*a.hash()]);
+        assert_eq!(
+            direct_hashes(&router.add_local(a.clone(), now), P1),
+            vec![*a.hash()]
+        );
     }
 
     #[test]
@@ -716,15 +721,21 @@ mod tests {
         assert_eq!(direct_hashes(&plan, P3), vec![*fresh.hash()]);
         assert!(direct_hashes(&plan, P1).is_empty());
         // Asking again changes nothing: `old` is still held back.
-        assert!(router.plan_all(change + Duration::from_millis(50)).is_empty());
+        assert!(router
+            .plan_all(change + Duration::from_millis(50))
+            .is_empty());
 
         // The ledger that was in consensus externalizes without `old`: its
         // set may have been built before `old` was accepted. The next one
         // may have been built before `old` reached the leader.
         router.ledger_externalized(&[]);
-        assert!(router.plan_all(change + Duration::from_millis(400)).is_empty());
+        assert!(router
+            .plan_all(change + Duration::from_millis(400))
+            .is_empty());
         router.ledger_externalized(&[]);
-        assert!(router.plan_all(change + Duration::from_millis(1200)).is_empty());
+        assert!(router
+            .plan_all(change + Duration::from_millis(1200))
+            .is_empty());
         // The third was built with `old` in the mempool and did not have it
         // either: now it goes to the new target, once, and so does the one
         // that was just too old at the change.
@@ -732,7 +743,9 @@ mod tests {
         let plan = router.plan_all(change + Duration::from_millis(2000));
         assert_eq!(direct_hashes(&plan, P3), vec![*old.hash(), *stale.hash()]);
         assert!(direct_hashes(&plan, P1).is_empty());
-        assert!(router.plan_all(change + Duration::from_millis(2100)).is_empty());
+        assert!(router
+            .plan_all(change + Duration::from_millis(2100))
+            .is_empty());
     }
 
     #[test]
@@ -779,14 +792,20 @@ mod tests {
         // The node closes its ledger late: the targets change 600 ms after
         // `a` went to the leader, which has it in the set in consensus.
         assert!(router.set_targets(Some(vec![LEADER1, LEADER2])));
-        assert!(router.plan_all(start + Duration::from_millis(600)).is_empty());
+        assert!(router
+            .plan_all(start + Duration::from_millis(600))
+            .is_empty());
         // That set externalizes two ledgers later (this node sees ledgers
         // late): `a` is gone, and LEADER2 never got a copy that could have
         // arrived after it.
         router.ledger_externalized(&[]);
-        assert!(router.plan_all(start + Duration::from_millis(900)).is_empty());
+        assert!(router
+            .plan_all(start + Duration::from_millis(900))
+            .is_empty());
         router.ledger_externalized(&[]);
-        assert!(router.plan_all(start + Duration::from_millis(1700)).is_empty());
+        assert!(router
+            .plan_all(start + Duration::from_millis(1700))
+            .is_empty());
         router.ledger_externalized(&[*a.hash()]);
         assert!(router.plan_all(start + Duration::from_secs(2)).is_empty());
         assert!(router.was_finalized(a.hash()));
@@ -802,7 +821,9 @@ mod tests {
         assert!(router.add_local(a.clone(), start).is_empty());
         // Its term ends while `a` may be in its own set in consensus.
         router.set_targets(Some(vec![LEADER1]));
-        assert!(router.plan_all(start + Duration::from_millis(600)).is_empty());
+        assert!(router
+            .plan_all(start + Duration::from_millis(600))
+            .is_empty());
         router.ledger_externalized(&[]);
         router.ledger_externalized(&[]);
         router.ledger_externalized(&[]);
@@ -913,7 +934,9 @@ mod tests {
         }
         let plan = router.plan_all(now + RESEND_INTERVAL);
         assert_eq!(plan.direct.len(), 3);
-        assert!(router.plan_all(now + RESEND_INTERVAL + Duration::from_secs(1)).is_empty());
+        assert!(router
+            .plan_all(now + RESEND_INTERVAL + Duration::from_secs(1))
+            .is_empty());
         // A failed send is repeated at the next plan, whatever the interval.
         router.mark_unsent(&P2, &[*a.hash()]);
         let plan = router.plan_all(now + RESEND_INTERVAL + Duration::from_secs(2));

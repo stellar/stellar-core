@@ -55,7 +55,8 @@ impl Node {
     async fn admitted_within(&mut self, window: Duration) -> Vec<[u8; 32]> {
         let deadline = tokio::time::Instant::now() + window;
         let mut hashes = Vec::new();
-        while let Ok(Some(command)) = tokio::time::timeout_at(deadline, self.admissions.recv()).await
+        while let Ok(Some(command)) =
+            tokio::time::timeout_at(deadline, self.admissions.recv()).await
         {
             if let CoreCommand::SubmitTx { tx, .. } = command {
                 self.admitted.insert(*tx.hash());
@@ -88,7 +89,11 @@ impl Node {
     }
 }
 
-fn sign_identity(validator: &ed25519::Keypair, network_id: &[u8; 32], peer: &PeerId) -> NodeIdentity {
+fn sign_identity(
+    validator: &ed25519::Keypair,
+    network_id: &[u8; 32],
+    peer: &PeerId,
+) -> NodeIdentity {
     let signature: [u8; 64] = validator
         .sign(&node_id_binding(network_id, peer))
         .try_into()
@@ -207,7 +212,10 @@ async fn a_transaction_goes_to_the_targets_only_and_follows_them() {
     leader2.expect_admitted(&pending).await;
     // Nobody else gets them: the origin sent no advert, and the targets do
     // not relay what was sent to them directly.
-    assert!(other.admitted_within(Duration::from_millis(700)).await.is_empty());
+    assert!(other
+        .admitted_within(Duration::from_millis(700))
+        .await
+        .is_empty());
     assert_eq!(origin.counter(|m| &m.flood_advertised), 0);
     assert_eq!(origin.counter(|m| &m.flood_tx_direct_sent), 4);
     assert_eq!(origin.counter(|m| &m.flood_tx_local_flooded), 0);
@@ -225,7 +233,10 @@ async fn a_transaction_goes_to_the_targets_only_and_follows_them() {
     origin
         .set_targets(Some(vec![other.node_id(), leader1.node_id()]))
         .await;
-    assert!(other.admitted_within(Duration::from_millis(300)).await.is_empty());
+    assert!(other
+        .admitted_within(Duration::from_millis(300))
+        .await
+        .is_empty());
     assert_eq!(origin.counter(|m| &m.flood_tx_direct_sent), 4);
     // The next two ledgers do not have it either: now it moves, and only
     // to the new target.
@@ -233,7 +244,10 @@ async fn a_transaction_goes_to_the_targets_only_and_follows_them() {
     origin.handle.ledger_externalized(&[]);
     origin.handle.flush_local_txs().await;
     other.expect_admitted(&pending).await;
-    assert!(other.admitted_within(Duration::from_millis(500)).await.is_empty());
+    assert!(other
+        .admitted_within(Duration::from_millis(500))
+        .await
+        .is_empty());
     assert_eq!(origin.counter(|m| &m.flood_tx_direct_sent), 5);
     assert_eq!(leader1.counter(|m| &m.flood_tx_direct_recv), 2);
     assert_eq!(origin.counter(|m| &m.flood_advertised), 0);
@@ -311,7 +325,10 @@ async fn a_directly_received_transaction_joins_a_later_flood() {
     let tx = test_tx(1);
     origin.submit(&tx).await;
     relay.expect_admitted(&tx).await;
-    assert!(far.admitted_within(Duration::from_millis(700)).await.is_empty());
+    assert!(far
+        .admitted_within(Duration::from_millis(700))
+        .await
+        .is_empty());
     assert_eq!(relay.counter(|m| &m.flood_tx_direct_recv), 1);
 
     // Time passes: the transaction is long gone from the short-lived buffers

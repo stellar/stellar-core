@@ -3,9 +3,9 @@
 // of this distribution or at http://www.apache.org/licenses/LICENSE-2.0
 
 #include "overlay/RustOverlayManager.h"
-#include "herder/Herder.h"
 #include "crypto/SHA.h"
 #include "crypto/SecretKey.h"
+#include "herder/Herder.h"
 #include "herder/TxSetFrame.h"
 #include "lib/json/json.h"
 #include "main/Application.h"
