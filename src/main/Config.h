@@ -556,6 +556,39 @@ class Config : public std::enable_shared_from_this<Config>
     // how often that happens.
     uint32_t EXPERIMENTAL_TX_SET_PULL_MARGIN_PERCENT;
 
+    // How the round's leader gets its transaction set to the other nodes
+    // (experimental; see overlay/src/flood/txset_tree.rs):
+    //  "off"  - it writes the set to every peer (as before).
+    //  "star" - the same, with a header that says when it was sent, so that
+    //           the delivery can be measured like a tree's.
+    //  "hash" - down a spanning tree that every node derives from the nodes
+    //           of the leader schedule and the slot's seed: the leader writes
+    //           the set to its children only, and every node passes it on to
+    //           its own.
+    //  "rtt"  - down a tree the leader lays out by its round-trip times to
+    //           its peers; the order travels with the set.
+    //  "coded" - as erasure-coded pieces: the leader cuts the set into 16
+    //           pieces of which any 8 rebuild it (fewer in a small network),
+    //           signs the root of their Merkle tree and sends every piece
+    //           to its own relays; a node gets its pieces from as many
+    //           different senders, so up to half of them can fail or lie
+    //           without the node having to wait and ask.
+    // Every node of a network should use the same value: a node relays in
+    // "hash", "rtt" and "coded" only, and only what fits its own mode.
+    std::string EXPERIMENTAL_TX_SET_TREE;
+
+    // Children per node in that tree. 0 = the smallest number that reaches
+    // every node in two hops (9 for 90 nodes).
+    uint32_t EXPERIMENTAL_TX_SET_TREE_FANOUT;
+
+    // For tests and fault runs: the validators with the N smallest node IDs
+    // among the nodes of the leader schedule pass nothing on (tree frames or
+    // pieces). They still lead, receive and vote. 0 = nobody (default).
+    uint32_t EXPERIMENTAL_TX_SET_TREE_WITHHOLDERS_FOR_TESTING;
+
+    // EXPERIMENTAL_TX_SET_TREE as the overlay's mode byte.
+    uint8_t txSetTreeMode() const;
+
     // Allow downloading of transaction sets in parallel with SCP (experimental)
     bool EXPERIMENTAL_PARALLEL_TX_SET_DOWNLOAD;
 

@@ -436,6 +436,85 @@ HerderImpl::lostSync()
     updateTxFloodTargets();
 }
 
+void
+HerderImpl::updateTxSetTree()
+{
+    auto const& cfg = mApp.getConfig();
+    uint8_t const mode = cfg.txSetTreeMode();
+    if (mode == 0 || mApp.isStopping())
+    {
+        // Off: the overlay is never told, and pushes as before.
+        return;
+    }
+    auto const& lcl = mLedgerManager.getLastClosedLedgerHeader();
+    uint32_t const next = lcl.header.ledgerSeq + 1;
+    // The nodes of the trees are the nodes of the leader schedule (the
+    // transitive quorum).
+    auto const& nodes = mHerderSCPDriver.getLeaderSchedule(next);
+    if (nodes.empty())
+    {
+        return;
+    }
+    // Who may root a tree: the leaders of the slot's first rounds. A node
+    // relays only for those, so that no other validator can have its frames
+    // passed on. (The leader of a later round is not named: its overlay
+    // pushes its set to every peer instead.)
+    size_t const ROUNDS = 3;
+    std::vector<NodeID> nextLeaders;
+    for (uint32_t round = 1; round <= ROUNDS; ++round)
+    {
+        auto leader = mHerderSCPDriver.getRoundLeader(next, round);
+        if (leader && std::find(nextLeaders.begin(), nextLeaders.end(),
+                                *leader) == nextLeaders.end())
+        {
+            nextLeaders.emplace_back(*leader);
+        }
+    }
+    // The slot after: the node that closes the next ledger may keep leading
+    // (its term), or a new order starts, seeded with the last closed
+    // ledger's hash (see LeaderSchedule.h).
+    std::vector<NodeID> afterLeaders = nextLeaders;
+    auto const fresh = computeLeaderSchedule(lcl.hash, nodes);
+    for (size_t i = 0; i < std::min(ROUNDS, fresh.size()); ++i)
+    {
+        if (std::find(afterLeaders.begin(), afterLeaders.end(), fresh[i]) ==
+            afterLeaders.end())
+        {
+            afterLeaders.emplace_back(fresh[i]);
+        }
+    }
+    // The seeds are those of the leader schedules: the hash of the ledger
+    // before the last closed one for the next slot, and the last closed
+    // ledger's own for the slot after.
+    std::vector<OverlayIPC::TxSetTreeSlot> const slots{
+        {next, lcl.header.previousLedgerHash, std::move(nextLeaders)},
+        {next + 1, lcl.hash, std::move(afterLeaders)}};
+    // For tests and fault runs: the validators with the smallest node IDs
+    // withhold what they should relay. The overlay is told with the top bit
+    // of the mode byte.
+    uint8_t withhold = 0;
+    if (auto const withholders =
+            cfg.EXPERIMENTAL_TX_SET_TREE_WITHHOLDERS_FOR_TESTING;
+        withholders > 0)
+    {
+        auto const& self = cfg.NODE_SEED.getPublicKey();
+        size_t const smaller =
+            std::count_if(nodes.begin(), nodes.end(),
+                          [&](NodeID const& node) { return node < self; });
+        bool const listed =
+            std::find(nodes.begin(), nodes.end(), self) != nodes.end();
+        if (listed && smaller < withholders)
+        {
+            withhold = 0x80;
+        }
+    }
+    mApp.getOverlayManager().setTxSetTree(
+        static_cast<uint8_t>(mode | withhold),
+        static_cast<uint8_t>(
+            std::min<uint32_t>(cfg.EXPERIMENTAL_TX_SET_TREE_FANOUT, UINT8_MAX)),
+        slots, nodes);
+}
+
 std::optional<std::vector<NodeID>>
 HerderImpl::computeTxFloodTargets()
 {
@@ -2388,6 +2467,7 @@ HerderImpl::lastClosedLedgerIncreased(bool latest, TxSetXDRFrameConstPtr txSet,
         // The new ledger's hash seeds the next slot's leader schedule: the
         // transactions this node holds go to the new leaders now.
         updateTxFloodTargets();
+        updateTxSetTree();
 
         // Now that the new ledger is closed, process any already-buffered SCP
         // envelopes for the next slot. Posted to the main thread so control
