@@ -411,8 +411,14 @@ mod tests {
             MessageType::try_from(15).unwrap(),
             MessageType::SetNodeIdentity
         );
-        assert_eq!(MessageType::try_from(16).unwrap(), MessageType::SetTxTargets);
-        assert_eq!(MessageType::try_from(17).unwrap(), MessageType::SetTxSetTree);
+        assert_eq!(
+            MessageType::try_from(16).unwrap(),
+            MessageType::SetTxTargets
+        );
+        assert_eq!(
+            MessageType::try_from(17).unwrap(),
+            MessageType::SetTxSetTree
+        );
         assert_eq!(
             MessageType::try_from(106).unwrap(),
             MessageType::OverlayIdentity

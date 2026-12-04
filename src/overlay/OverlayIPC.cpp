@@ -891,8 +891,7 @@ OverlayIPC::setTxTargets(std::optional<std::vector<NodeID>> const& targets)
     }
     IPCMessage msg;
     msg.type = IPCMessageType::SET_TX_TARGETS;
-    uint32_t const count =
-        targets ? static_cast<uint32_t>(targets->size()) : 0;
+    uint32_t const count = targets ? static_cast<uint32_t>(targets->size()) : 0;
     msg.payload.resize(5 + static_cast<size_t>(count) * 32);
     msg.payload[0] = targets ? 0 : 1;
     std::memcpy(msg.payload.data() + 1, &count, 4);

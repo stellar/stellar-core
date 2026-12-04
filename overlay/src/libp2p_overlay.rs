@@ -384,10 +384,7 @@ impl OverlayHandle {
     /// [`Self::ledger_externalized`] and [`Self::set_tx_targets`]; the returned
     /// plan is carried out with [`Self::send_local_tx`].
     pub fn add_local_tx(&self, tx: Arc<ValidatedTx>) -> SendPlan<PeerId> {
-        self.tx_router
-            .lock()
-            .unwrap()
-            .add_local(tx, Instant::now())
+        self.tx_router.lock().unwrap().add_local(tx, Instant::now())
     }
 
     /// Carry out a plan from [`Self::add_local_tx`].
@@ -1164,11 +1161,7 @@ impl StellarOverlay {
                     // connection close and forgotten who this node is.
                     let identity = self.state.identity.lock().unwrap().ours.clone();
                     if let Some(identity) = identity {
-                        tokio::spawn(send_node_identity(
-                            self.control.clone(),
-                            peer_id,
-                            identity,
-                        ));
+                        tokio::spawn(send_node_identity(self.control.clone(), peer_id, identity));
                     }
                 }
             }
@@ -1229,7 +1222,12 @@ impl StellarOverlay {
                     }
                     // Whatever was queued for the peer is not sent; the
                     // router forgets its sends to the peer just below.
-                    self.state.direct_out.lock().unwrap().queued.remove(&peer_id);
+                    self.state
+                        .direct_out
+                        .lock()
+                        .unwrap()
+                        .queued
+                        .remove(&peer_id);
                     let (identified, gone) = {
                         let mut router = self.state.tx_router.lock().unwrap();
                         let gone = router.node_of(&peer_id).copied();
@@ -1450,7 +1448,14 @@ impl StellarOverlay {
         for (peer, (node_id, signature)) in waiting {
             accept_node_id_claim(&self.state, peer, node_id, signature).await;
         }
-        let peers: Vec<PeerId> = self.state.peer_streams.read().await.keys().cloned().collect();
+        let peers: Vec<PeerId> = self
+            .state
+            .peer_streams
+            .read()
+            .await
+            .keys()
+            .cloned()
+            .collect();
         for peer in peers {
             let control = self.control.clone();
             let identity = identity.clone();
@@ -2592,11 +2597,7 @@ async fn send_tx_bodies(state: &SharedState, peer: PeerId, txs: Vec<Arc<Validate
                 .fetch_add(payload_bytes as u64, Ordering::Relaxed);
         } else {
             let unsent: Vec<[u8; 32]> = txs[first..].iter().map(|tx| *tx.hash()).collect();
-            state
-                .tx_router
-                .lock()
-                .unwrap()
-                .mark_unsent(&peer, &unsent);
+            state.tx_router.lock().unwrap().mark_unsent(&peer, &unsent);
             return;
         }
     }
@@ -3439,7 +3440,10 @@ async fn handle_tx_response(state: &Arc<SharedState>, peer_id: &PeerId, tx: Arc<
     // has. It is in the mempool now, and stays until a build finds it
     // invalid (or, where ledgers are not applied, includes it again).
     if state.tx_router.lock().unwrap().was_finalized(&hash) {
-        state.metrics.flood_tx_late_copy.fetch_add(1, Ordering::Relaxed);
+        state
+            .metrics
+            .flood_tx_late_copy
+            .fetch_add(1, Ordering::Relaxed);
         debug!(
             "TX_LATE_COPY: TX {:02x?}... from {} arrived after it externalized",
             &hash[..4],
