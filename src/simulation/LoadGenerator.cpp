@@ -733,10 +733,12 @@ LoadGenerator::generateLoad(GeneratedLoadConfig cfg)
             : getTxPerStep(cfg.txRate, cfg.spikeInterval, cfg.spikeSize);
     auto submitScope = mStepTimer.TimeScope();
 
-    uint64_t now = mApp.timeNow();
-    // Cleaning up accounts every second, so we don't call potentially expensive
-    // cleanup function too often
-    if (now != mLastSecond && cfg.mode != LoadGenMode::PAY_PREGENERATED)
+    // Clean up accounts and log progress once per second. Compare step start
+    // times, so a step that crosses a second boundary doesn't skip cleanup.
+    uint64_t const stepStartSecond = mApp.timeNow();
+    bool const isNewSecond = stepStartSecond != mLastSecond;
+    mLastSecond = stepStartSecond;
+    if (isNewSecond && cfg.mode != LoadGenMode::PAY_PREGENERATED)
     {
         cleanupAccounts();
     }
@@ -911,15 +913,16 @@ LoadGenerator::generateLoad(GeneratedLoadConfig cfg)
 
     auto submit = submitScope.Stop();
 
-    now = mApp.timeNow();
+    if (mStepSubmittedCallbackForTesting)
+    {
+        mStepSubmittedCallbackForTesting();
+    }
 
-    // Emit a log message once per second.
-    if (now != mLastSecond)
+    if (isNewSecond)
     {
         logProgress(submit, cfg);
     }
 
-    mLastSecond = now;
     mTotalSubmitted += count;
     scheduleLoadGeneration(cfg);
 }

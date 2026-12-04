@@ -347,6 +347,73 @@ TEST_CASE("generate load with unique accounts", "[loadgen]")
     }
 }
 
+// A step that crosses a second boundary must not skip the once-per-second
+// account cleanup, or the pool drains ("no more accounts available").
+TEST_CASE("loadgen recycles accounts when steps cross second boundaries",
+          "[loadgen]")
+{
+    Hash networkID = sha256(getTestConfig().NETWORK_PASSPHRASE);
+    uint32_t const nAccounts = 100;
+    // More payments than accounts, so accounts must be recycled.
+    uint32_t const nTxs = nAccounts * 2;
+    // Low enough to pass loadgen's unique-account precheck.
+    uint32_t const txRate = 5;
+
+    Simulation::pointer simulation =
+        Topologies::pair(Simulation::OVER_LOOPBACK, networkID, [&](int i) {
+            auto cfg = getTestConfig(i);
+            cfg.GENESIS_TEST_ACCOUNT_COUNT = nAccounts;
+            return cfg;
+        });
+
+    simulation->startAllNodes();
+    simulation->crankUntil(
+        [&]() { return simulation->haveAllExternalized(3, 1); },
+        2 * simulation->getExpectedLedgerCloseTime(), false);
+
+    auto nodes = simulation->getNodes();
+    auto& app = *nodes[0];
+    auto& loadGen = app.getLoadGenerator();
+
+    // End each step just past a second boundary, so the next step starts in
+    // that same second. Shift all nodes' wall clocks to keep them in sync.
+    std::chrono::microseconds offset{0};
+    loadGen.setStepSubmittedCallbackForTesting([&]() {
+        auto const now = app.getClock().system_now();
+        auto const nextSecond = std::chrono::floor<std::chrono::seconds>(now) +
+                                std::chrono::seconds(1) +
+                                std::chrono::milliseconds(1);
+        offset += std::chrono::duration_cast<std::chrono::microseconds>(
+            nextSecond - now);
+        for (auto const& node : nodes)
+        {
+            node->getClock().setSystemTimeOffset(offset);
+        }
+    });
+    // The hook captures locals by reference; remove it before they go away.
+    auto clearHook =
+        gsl::finally([&]() { loadGen.setStepSubmittedCallbackForTesting({}); });
+
+    loadGen.generateLoad(
+        GeneratedLoadConfig::txLoad(LoadGenMode::PAY, nAccounts, nTxs, txRate));
+
+    auto& complete =
+        app.getMetrics().NewMeter({"loadgen", "run", "complete"}, "run");
+    auto& failed =
+        app.getMetrics().NewMeter({"loadgen", "run", "failed"}, "run");
+    simulation->crankUntil(
+        [&]() { return complete.count() == 1 || failed.count() == 1; },
+        std::chrono::seconds(nTxs / txRate) +
+            20 * simulation->getExpectedLedgerCloseTime(),
+        false);
+
+    REQUIRE(failed.count() == 0);
+    REQUIRE(complete.count() == 1);
+    REQUIRE(
+        app.getMetrics().NewCounter({"ledger", "apply", "success"}).count() ==
+        nTxs);
+}
+
 TEST_CASE("modify soroban network config", "[loadgen][soroban]")
 {
     Hash networkID = sha256(getTestConfig().NETWORK_PASSPHRASE);
