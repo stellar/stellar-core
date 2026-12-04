@@ -12,6 +12,8 @@
 #include "test/TxTests.h"
 #include "util/NonCopyable.h"
 #include "xdr/Stellar-types.h"
+#include <functional>
+#include <utility>
 #include <vector>
 
 namespace medida
@@ -224,7 +226,17 @@ class LoadGenerator
 
     void stop();
 
+    // Only for loadgen's own tests. Called after each step's submission loop,
+    // even if it submitted nothing.
+    void
+    setStepSubmittedCallbackForTesting(std::function<void()> cb)
+    {
+        mStepSubmittedCallbackForTesting = std::move(cb);
+    }
+
   private:
+    std::function<void()> mStepSubmittedCallbackForTesting;
+
     struct TxMetrics
     {
         medida::Meter& mNativePayment;
