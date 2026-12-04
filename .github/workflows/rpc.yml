@@ -32,8 +32,11 @@ jobs:
 
   rpc:
     needs: protocol
-    uses: stellar/stellar-rpc/.github/workflows/integration-tests.yml@efd9eb95f1ed8a7d69d28f12e89762c3ecb64bcc
+    # Take the workflow from the same branch as the code it tests, so the two
+    # don't drift apart.
+    uses: stellar/stellar-rpc/.github/workflows/integration-tests.yml@protocol-next
     with:
       rpc_git_ref: protocol-next
+      daemon: rpcv1
       core_git_ref: ${{ github.sha }}
       protocol_version: ${{ needs.protocol.outputs.version }}
