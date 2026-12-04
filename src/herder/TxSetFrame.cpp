@@ -18,6 +18,7 @@
 #include "main/Config.h"
 #include "transactions/MutableTransactionResult.h"
 #include "transactions/TransactionUtils.h"
+#include "util/BatchExecutor.h"
 #include "util/GlobalChecks.h"
 #include "util/Logging.h"
 #include "util/ProtocolVersion.h"
@@ -31,6 +32,7 @@
 
 #include <Tracy.hpp>
 #include <algorithm>
+#include <atomic>
 #include <future>
 #include <limits>
 #include <list>
@@ -1080,6 +1082,95 @@ TxSetBuilder::writeSelection(
     return std::make_pair(outputTxSet, std::move(outputApplicableTxSet));
 }
 
+std::shared_ptr<TxSetPreparedSelection>
+TxSetBuilder::prepareSelection(std::vector<TxSetPhaseFrame> const& phases,
+                               Application& app,
+                               TxSetValidationContext const& ctx,
+                               ApplyTimeOffset closeTimeOffset)
+{
+    ZoneScoped;
+    releaseAssert(threadIsMain());
+    releaseAssert(protocolVersionStartsFrom(ctx.mLcl.header.ledgerVersion,
+                                            SOROBAN_PROTOCOL_VERSION));
+    // As in writeSelection: the structure of the selection is checked on
+    // another thread while this one writes the set (both only read the
+    // selection), and waited for before anything is returned.
+    auto check = [&phases, &app, &ctx, closeTimeOffset]() {
+        return TxSetBuilder::checkSelection(phases, app, ctx,
+                                            /*isGeneralized=*/true,
+                                            closeTimeOffset);
+    };
+    std::future<TxSetValidationResult> selectionCheck;
+    try
+    {
+        selectionCheck = std::async(std::launch::async, check);
+    }
+    catch (std::system_error const&)
+    {
+        std::promise<TxSetValidationResult> done;
+        done.set_value(check());
+        selectionCheck = done.get_future();
+    }
+    auto prepared = std::make_shared<TxSetPreparedSelection>();
+    {
+        auto xdrTimer = app.getMetrics()
+                            .NewTimer({"herder", "txset", "build-xdr"})
+                            .TimeScope();
+        prepared->mPhases = phases;
+        transactionsToGeneralizedTransactionSetXDR(phases, Hash(),
+                                                   prepared->mXDR);
+    }
+    auto const result = selectionCheck.get();
+    if (result != TxSetValidationResult::VALID)
+    {
+        throw std::runtime_error(fmt::format(
+            FMT_STRING("Prepared an invalid tx set, validation result: {:s}"),
+            toString(result)));
+    }
+    return prepared;
+}
+
+std::pair<TxSetXDRFrameConstPtr, ApplicableTxSetFrameConstPtr>
+TxSetBuilder::writePreparedSelection(
+    TxSetPreparedSelection& prepared, Application& app,
+    ApplyTimeOffset closeTimeOffset, TxSetReadyCallback const& onTxSetReady,
+    std::shared_ptr<TxSetSelfCheck const>& deferredSelfCheck)
+{
+    ZoneScoped;
+    releaseAssert(threadIsMain());
+    releaseAssert(!app.getLedgerManager().isApplying());
+    auto const& lclHeader = app.getLedgerManager().getLastClosedLedgerHeader();
+    // All that was left to write.
+    prepared.mXDR.v1TxSet().previousLedgerHash = lclHeader.hash;
+    auto outputTxSet = TxSetXDRFrame::makeFromWire(std::move(prepared.mXDR));
+    if (onTxSetReady)
+    {
+        onTxSetReady(outputTxSet);
+    }
+    // What writeSelection checks of a written set before it returns.
+    if (!validateTxSetXDRStructure(outputTxSet->getGeneralizedXDR(),
+                                   lclHeader.header.ledgerVersion))
+    {
+        throw std::runtime_error(
+            "Couldn't prepare created tx set frame for apply");
+    }
+    size_t selected = 0;
+    for (auto const& phase : prepared.mPhases)
+    {
+        selected += phase.sizeTx();
+    }
+    if (outputTxSet->sizeTxTotal() != selected)
+    {
+        throw std::runtime_error("Created invalid tx set frame - shape is "
+                                 "mismatched after writing.");
+    }
+    deferredSelfCheck = TxSetBuilder::makeSelfCheck(
+        app, outputTxSet, lclHeader, prepared.mPhases, closeTimeOffset);
+    std::unique_ptr<ApplicableTxSetFrame> applicable(new ApplicableTxSetFrame(
+        app, lclHeader, prepared.mPhases, outputTxSet->getContentsHash()));
+    return std::make_pair(outputTxSet, std::move(applicable));
+}
+
 uint32_t
 TxSetBuildLimits::maxTxSetSizeOps() const
 {
@@ -1925,8 +2016,8 @@ TxSetXDRFrame::toStellarMessage() const
 #endif
 
 ApplicableTxSetFrameConstPtr
-TxSetXDRFrame::prepareForApply(Application& app,
-                               LedgerHeader const& lclHeader) const
+TxSetXDRFrame::prepareForApply(Application& app, LedgerHeader const& lclHeader,
+                               size_t maxTasks) const
 {
 #ifdef BUILD_TESTS
     if (mApplicableTxSetOverride)
@@ -1952,7 +2043,8 @@ TxSetXDRFrame::prepareForApply(Application& app,
         {
             auto maybePhase = TxSetPhaseFrame::makeFromWire(
                 static_cast<TxSetPhase>(phaseId), app.getNetworkID(),
-                xdrPhases[phaseId]);
+                xdrPhases[phaseId],
+                maxTasks > 1 ? &app.getBatchExecutor() : nullptr, maxTasks);
             if (!maybePhase)
             {
                 return nullptr;
@@ -2332,7 +2424,8 @@ TxSetPhaseFrame::Iterator::operator!=(Iterator const& other) const
 
 std::optional<TxSetPhaseFrame>
 TxSetPhaseFrame::makeFromWire(TxSetPhase phase, Hash const& networkID,
-                              TransactionPhase const& xdrPhase)
+                              TransactionPhase const& xdrPhase,
+                              BatchExecutor* executor, size_t maxTasks)
 {
     auto inclusionFeeMapPtr = std::make_shared<InclusionFeeMap>();
     auto& inclusionFeeMap = *inclusionFeeMapPtr;
@@ -2399,13 +2492,39 @@ TxSetPhaseFrame::makeFromWire(TxSetPhase phase, Hash const& networkID,
         }
         TxStageFrameList stages;
         stages.reserve(xdrStages.size());
+        // Every cluster is built on its own: nothing a cluster's frames,
+        // their hashes or its checks need is shared with another cluster.
+        struct ClusterToBuild
+        {
+            xdr::xvector<TransactionEnvelope> const* mXdr;
+            TxFrameList* mFrames;
+        };
+        std::vector<ClusterToBuild> clusters;
         for (auto const& xdrStage : xdrStages)
         {
             auto& stage = stages.emplace_back();
-            stage.reserve(xdrStage.size());
-            for (auto const& xdrCluster : xdrStage)
+            stage.resize(xdrStage.size());
+            for (size_t i = 0; i < xdrStage.size(); ++i)
             {
-                auto& cluster = stage.emplace_back();
+                clusters.push_back(ClusterToBuild{&xdrStage[i], &stage[i]});
+            }
+        }
+        enum ClusterStatus : uint8_t
+        {
+            CLUSTER_OK,
+            CLUSTER_INVALID_XDR,
+            CLUSTER_NOT_SORTED
+        };
+        std::vector<uint8_t> clusterStatus(clusters.size(), CLUSTER_OK);
+        // A task takes the next cluster no task has taken: there may be
+        // more clusters than tasks, and they differ in size.
+        std::atomic<size_t> nextCluster{0};
+        auto buildClusters = [&](size_t, size_t, size_t) {
+            for (size_t c = nextCluster.fetch_add(1); c < clusters.size();
+                 c = nextCluster.fetch_add(1))
+            {
+                auto const& xdrCluster = *clusters[c].mXdr;
+                auto& cluster = *clusters[c].mFrames;
                 cluster.reserve(xdrCluster.size());
                 for (auto const& env : xdrCluster)
                 {
@@ -2414,19 +2533,57 @@ TxSetPhaseFrame::makeFromWire(TxSetPhase phase, Hash const& networkID,
                     if (!tx->XDRProvidesValidFee() ||
                         tx->getInclusionFee() <= 0)
                     {
-                        CLOG_DEBUG(Herder, "Got bad generalized txSet: "
-                                           "transaction has invalid XDR");
-                        return std::nullopt;
+                        clusterStatus[c] = CLUSTER_INVALID_XDR;
+                        break;
                     }
                     cluster.push_back(tx);
-                    inclusionFeeMap[tx] = baseFee;
                 }
-                if (!std::is_sorted(cluster.begin(), cluster.end(),
+                // (This is what computes every transaction's full hash.)
+                if (clusterStatus[c] == CLUSTER_OK &&
+                    !std::is_sorted(cluster.begin(), cluster.end(),
                                     &TxSetUtils::hashTxSorter))
                 {
-                    CLOG_DEBUG(Herder, "Got bad generalized txSet: "
-                                       "cluster is not sorted");
-                    return std::nullopt;
+                    clusterStatus[c] = CLUSTER_NOT_SORTED;
+                }
+            }
+        };
+        size_t const tasks =
+            executor ? std::min({maxTasks, executor->preferredTaskCount(),
+                                 clusters.size()})
+                     : 1;
+        if (tasks > 1)
+        {
+            executor->executeBatchOverRanges(tasks, tasks, buildClusters);
+        }
+        else
+        {
+            buildClusters(0, clusters.size(), 0);
+        }
+        // The first cluster in the set's order that is not right says why
+        // the set is refused (a debug log line; built one after the other, a
+        // stage out of order was named before a bad cluster after it).
+        for (auto status : clusterStatus)
+        {
+            if (status == CLUSTER_INVALID_XDR)
+            {
+                CLOG_DEBUG(Herder, "Got bad generalized txSet: "
+                                   "transaction has invalid XDR");
+                return std::nullopt;
+            }
+            if (status == CLUSTER_NOT_SORTED)
+            {
+                CLOG_DEBUG(Herder, "Got bad generalized txSet: "
+                                   "cluster is not sorted");
+                return std::nullopt;
+            }
+        }
+        for (auto const& stage : stages)
+        {
+            for (auto const& cluster : stage)
+            {
+                for (auto const& tx : cluster)
+                {
+                    inclusionFeeMap[tx] = baseFee;
                 }
             }
             if (!std::is_sorted(stage.begin(), stage.end(),

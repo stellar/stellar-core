@@ -22,6 +22,7 @@
 
 namespace stellar
 {
+class BatchExecutor;
 class Application;
 class AbstractLedgerView;
 class SorobanNetworkConfig;
@@ -149,6 +150,10 @@ struct TxSetValidationContext
     // others are added to it. Only read while the validation tasks run, and
     // only written by the calling thread.
     TxValidationCache* mValidationCache{nullptr};
+    // The executor the tasks run on; null for the application's. A caller
+    // that may overlap with another user of the application's executor
+    // (which runs one batch at a time) brings one of its own.
+    BatchExecutor* mExecutor{nullptr};
 
     // The LCL as seen by the main thread. Main thread only.
     static TxSetValidationContext forLCL(Application& app);
@@ -334,8 +339,14 @@ class TxSetXDRFrame : public NonMovableOrCopyable
     // This may *only* be called when LCL hash matches the `previousLedgerHash`
     // of this `TxSetFrame` - tx sets with a wrong ledger hash shouldn't even
     // be attempted to be interpreted.
-    ApplicableTxSetFrameConstPtr
-    prepareForApply(Application& app, LedgerHeader const& lclHeader) const;
+    //
+    // `maxTasks` > 1 lets the Soroban phase be rebuilt from its wire form by
+    // that many tasks of the application's batch executor at most (see
+    // `TxSetPhaseFrame::makeFromWire`). The default is serial, on the
+    // calling thread.
+    ApplicableTxSetFrameConstPtr prepareForApply(Application& app,
+                                                 LedgerHeader const& lclHeader,
+                                                 size_t maxTasks = 1) const;
 
     bool isGeneralizedTxSet() const;
 
@@ -495,6 +506,17 @@ class TxSetPhaseFrame
     // transactions in the same lane)
     InclusionFeeMap const& getInclusionFeeMap() const;
 
+#ifdef BUILD_TESTS
+    // `makeFromWire`, for tests of the rebuild itself.
+    static std::optional<TxSetPhaseFrame>
+    makeFromWireForTesting(TxSetPhase phase, Hash const& networkID,
+                           TransactionPhase const& xdrPhase,
+                           BatchExecutor* executor, size_t maxTasks)
+    {
+        return makeFromWire(phase, networkID, xdrPhase, executor, maxTasks);
+    }
+#endif
+
     std::optional<Resource> getTotalResources(uint32_t ledgerVersion) const;
 
   private:
@@ -533,9 +555,17 @@ class TxSetPhaseFrame
 
     // Creates a new phase from `TransactionPhase` XDR coming from a
     // `GeneralizedTransactionSet`.
+    //
+    // The clusters of a parallel phase are independent of each other: with
+    // an `executor` and `maxTasks` > 1 they are built (a frame and its full
+    // hash per transaction, the checks of its fee fields and of the
+    // cluster's order) by up to `maxTasks` tasks of the executor. The
+    // executor runs one batch at a time: only a caller that cannot overlap
+    // with another user of it may pass one.
     static std::optional<TxSetPhaseFrame>
     makeFromWire(TxSetPhase phase, Hash const& networkID,
-                 TransactionPhase const& xdrPhase);
+                 TransactionPhase const& xdrPhase,
+                 BatchExecutor* executor = nullptr, size_t maxTasks = 1);
 
     // Creates a new phase from all the transactions in the legacy
     // `TransactionSet` XDR.
@@ -838,8 +868,18 @@ struct TxSetCandidateBatch
 using TxSetCandidateSource =
     std::function<std::optional<TxSetCandidateBatch>()>;
 
+// A selection whose set is written but for the hash of the ledger it goes on
+// top of (see TxSetBuilder::prepareSelection).
+struct TxSetPreparedSelection
+{
+    std::vector<TxSetPhaseFrame> mPhases;
+    // previousLedgerHash is empty until the set is written out.
+    GeneralizedTransactionSet mXDR;
+};
+
 // The steps `makeTxSetFromTransactions` is made of, for callers that run them
 // apart from each other.
+
 class TxSetBuilder
 {
   public:
@@ -932,6 +972,29 @@ class TxSetBuilder
                    bool enforceTxsApplyOrder = false
 #endif
     );
+
+    // `writeSelection` in two steps, for a selection that is complete before
+    // the ledger it goes on top of has closed (see
+    // HerderImpl::prepareEarlyCompletion).
+    //
+    // `prepareSelection` validates the structure of the selection on the
+    // ledger `ctx` describes (the state the closing ledger's execution left)
+    // and writes the set's XDR with an empty previous ledger hash. Throws if
+    // the check fails. It reads nothing of the last closed ledger and may
+    // run while a ledger is applied. Generalized sets only. Main thread.
+    static std::shared_ptr<TxSetPreparedSelection>
+    prepareSelection(std::vector<TxSetPhaseFrame> const& phases,
+                     Application& app, TxSetValidationContext const& ctx,
+                     ApplyTimeOffset closeTimeOffset);
+    // `writePreparedSelection` puts the hash of the LCL into that XDR and
+    // goes on as `writeSelection` does with a deferred self check, which it
+    // returns: the caller must have made sure that the LCL is the ledger
+    // the selection was prepared on. Consumes `prepared`. Main thread.
+    static std::pair<TxSetXDRFrameConstPtr, ApplicableTxSetFrameConstPtr>
+    writePreparedSelection(
+        TxSetPreparedSelection& prepared, Application& app,
+        ApplyTimeOffset closeTimeOffset, TxSetReadyCallback const& onTxSetReady,
+        std::shared_ptr<TxSetSelfCheck const>& deferredSelfCheck);
 
   private:
     friend std::pair<TxSetXDRFrameConstPtr, ApplicableTxSetFrameConstPtr>

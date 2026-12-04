@@ -974,6 +974,8 @@ HerderImpl::shutdown()
     stopSignaturePrewarm();
     stopProposalPrevalidation(nullptr);
     stopEarlyTxSetSelection();
+    mPreparedEarlyCompletion.reset();
+    mExecutedForEarlyCompletion.reset();
     mTrackingTimer.cancel();
     mOutOfSyncTimer.cancel();
     mTriggerTimer.cancel();
@@ -1182,6 +1184,7 @@ HerderImpl::valueExternalized(uint64 slotIndex, StellarValue const& value,
 {
     ZoneScoped;
     int const DUMP_SCP_TIMEOUT_SECONDS = 20;
+    mLastExternalized = std::make_pair(slotIndex, value);
     // A prewarm for this slot is done serving; the one for the next ledger
     // (started when this slot's ballot did) keeps running.
     if (mSignaturePrewarm && mSignaturePrewarm->ledgerSeq <= slotIndex)
@@ -1251,6 +1254,33 @@ HerderImpl::valueExternalized(uint64 slotIndex, StellarValue const& value,
         // This call may trigger application of buffered ledgers and in some
         // cases a ledger trigger
         processExternalized(slotIndex, value, isLatestSlot);
+    }
+
+    // The ledger's apply (for a value that was executed speculatively: its
+    // commit) has been handed to the apply thread. If this node completed
+    // the execution before and waits to complete its next set on it (see
+    // prepareEarlyCompletion), this is the time.
+    if (mExecutedForEarlyCompletion)
+    {
+        auto state = std::move(mExecutedForEarlyCompletion);
+        mExecutedForEarlyCompletion.reset();
+        if (state->mLedgerSeq == slotIndex && state->mValue == value)
+        {
+            // Not from here: this is called from inside SCP, before the
+            // statement that says this node externalized has been sent, and
+            // the completion pulls the mempool and takes its time.
+            mApp.postOnMainThread(
+                [this, state = std::move(state)]() mutable {
+                    if (mApp.isStopping() || !mLastExternalized ||
+                        mLastExternalized->first != state->mLedgerSeq ||
+                        !(mLastExternalized->second == state->mValue))
+                    {
+                        return;
+                    }
+                    prepareEarlyCompletion(std::move(state));
+                },
+                "complete the next tx set on the executed state");
+        }
     }
 }
 
@@ -1541,6 +1571,26 @@ HerderImpl::startProposalPrevalidation(
         mEarlyTxSetPlan->slotIndex == state->mLedgerSeq &&
         mEarlyTxSetPlan->stellarValue == state->mValue)
     {
+        // With the setting, the selection is completed here and now, on
+        // this state, instead of when the ledger has closed.
+        if (mApp.getConfig().EXPERIMENTAL_COMPLETE_TX_SET_DURING_COMMIT)
+        {
+            // Once the ledger has externalized with the executed value, and
+            // not before: until then this thread has the ledger's consensus
+            // to run, and the state may not be the ledger's.
+            if (mLastExternalized &&
+                mLastExternalized->first == state->mLedgerSeq)
+            {
+                if (mLastExternalized->second == state->mValue)
+                {
+                    prepareEarlyCompletion(std::move(state));
+                }
+            }
+            else
+            {
+                mExecutedForEarlyCompletion = std::move(state);
+            }
+        }
         return;
     }
     stopProposalPrevalidation(nullptr);
@@ -2432,6 +2482,19 @@ HerderImpl::lastClosedLedgerIncreased(bool latest, TxSetXDRFrameConstPtr txSet,
                     .Mark();
             }
             stopEarlyTxSetSelection();
+        }
+        // And for a completion prepared on the executed state of a ledger
+        // that is not the one that closed.
+        if (mPreparedEarlyCompletion &&
+            (mPreparedEarlyCompletion->state->mLedgerSeq !=
+                 lcl.header.ledgerSeq ||
+             !(mPreparedEarlyCompletion->state->mValue == lcl.header.scpValue)))
+        {
+            mApp.getMetrics()
+                .NewMeter({"herder", "txset", "early-prepared-discarded"},
+                          "txset")
+                .Mark();
+            mPreparedEarlyCompletion.reset();
         }
         // Results computed on the previous ledger are of no use either,
         // whether or not this node builds on the new one.
@@ -3558,6 +3621,18 @@ HerderImpl::earlyTxSetStartDelay() const
         // Nothing measured yet: start at once.
         return milliseconds::zero();
     }
+    if (mApp.getConfig().EXPERIMENTAL_COMPLETE_TX_SET_DURING_COMMIT &&
+        mApp.getConfig().EXPERIMENTAL_SPECULATIVE_LEDGER_APPLY &&
+        mEarlyPrepareLikely)
+    {
+        // The selection is needed when the ledger has been executed and has
+        // externalized, a commit earlier than the build that the delay
+        // below is aimed at; what arrives after it is added then, by the
+        // top-up. Only while completions are being prepared: a selection
+        // that is completed at the close after all (a transaction with time
+        // bounds, say) is better made as late as the delay below makes it.
+        return milliseconds::zero();
+    }
     // The earlier of what the build did lately and what it did last time,
     // less a selection that takes as long as the slower of the two, with a
     // quarter to spare, and 30 ms for the hand-over.
@@ -3790,6 +3865,204 @@ HerderImpl::startEarlyTxSetSelection(uint64_t slotIndex, Value const& value,
     }
 }
 
+void
+HerderImpl::prepareEarlyCompletion(
+    std::shared_ptr<ExecutedLedgerState const> state)
+{
+    ZoneScoped;
+    releaseAssert(threadIsMain());
+    mPreparedEarlyCompletion.reset();
+    auto& metrics = mApp.getMetrics();
+    auto mark = [&](char const* name) {
+        metrics.NewMeter({"herder", "txset", name}, "txset").Mark();
+    };
+    // The selection must (still) be the one planned for the ledger after the
+    // executed one, closing with the executed value.
+    if (!state || state->mTxSetSkipped || !state->mValue.upgrades.empty() ||
+        !mEarlyTxSetPlan || !mEarlyTxSetPlan->planned ||
+        mEarlyTxSetPlan->slotIndex != state->mLedgerSeq ||
+        !(mEarlyTxSetPlan->stellarValue == state->mValue) ||
+        mTxSetSelfCheckFailed ||
+        buildsLegacyTxSet(state->mHeader->ledgerVersion) ||
+        !state->mPreviousLedger->hasSorobanConfig())
+    {
+        return;
+    }
+    auto const job = mEarlyTxSet;
+    if (!job || !job->mDone.load())
+    {
+        // completeEarlyTxSet does it at the close, if the selection is there
+        // by then.
+        mark("early-prepare-not-ready");
+        mEarlyPrepareLikely = false;
+        return;
+    }
+    // A set is selected within the limits of the ledger it goes on top of:
+    // here, those the executed ledger's header shows and the configuration
+    // of the ledger before (the value has no upgrades).
+    TxSetBuildLimits limits;
+    limits.mLclHeader = *state->mHeader;
+    limits.mSorobanConfig = &state->mPreviousLedger->getSorobanConfig();
+    // The selection stays with the job: if nothing comes of this, it is
+    // completed at the close as without the setting.
+    std::shared_ptr<EarlyTxSetSelection> early;
+    {
+        std::lock_guard<std::mutex> lock(job->mMutex);
+        early = job->mSelection;
+    }
+    if (!early || early->mLedgerSeq != state->mLedgerSeq + 1 ||
+        !limits.sameAs(early->mLimits))
+    {
+        mark("early-prepare-not-ready");
+        mEarlyPrepareLikely = false;
+        return;
+    }
+    // The close time of the set is not known yet. A transaction whose
+    // validity depends on it (time bounds, a minimum sequence age) cannot be
+    // judged here, neither as valid nor as invalid: if the selection or a
+    // candidate of the top-up is one, nothing is prepared.
+    auto dependsOnCloseTime = [](TxFrameList const& txs) {
+        return std::any_of(
+            txs.begin(), txs.end(), [](TransactionFrameBasePtr const& tx) {
+                return txValidityDependsOnCloseTime(tx->getEnvelope());
+            });
+    };
+    bool closeTimeDependent = dependsOnCloseTime(early->mLeftovers);
+    for (auto const& phase : early->mPhases)
+    {
+        for (auto const& tx : phase)
+        {
+            closeTimeDependent =
+                closeTimeDependent ||
+                txValidityDependsOnCloseTime(tx->getEnvelope());
+        }
+    }
+    if (closeTimeDependent)
+    {
+        mark("early-prepare-skipped");
+        mEarlyPrepareLikely = false;
+        return;
+    }
+    auto timer =
+        metrics.NewTimer({"herder", "txset", "early-prepare"}).TimeScope();
+    // The validation runs on an executor of this function's own: the
+    // application's runs one batch at a time, and the apply thread may be
+    // using it (for a ledger queued behind the one it commits, or for
+    // another speculative execution).
+    if (!mEarlyCompletionExecutor)
+    {
+        mEarlyCompletionExecutor =
+            std::make_unique<BatchExecutor>(/*pinWorkers=*/false);
+        mEarlyCompletionExecutor->setPreferredTaskCount(
+            mApp.getConfig().BATCH_EXECUTOR_TASKS);
+    }
+    // The executed ledger as the ledger the set goes on top of. Its hash is
+    // not known yet and nothing below reads it.
+    LedgerHeaderHistoryEntry executed;
+    executed.header = *state->mHeader;
+    TxSetValidationContext ctx{
+        executed, limits.mSorobanConfig,
+        [state, &metrics]() { return state->makeView(metrics); },
+        mEarlyCompletionExecutor->preferredTaskCount()};
+    ctx.mExecutor = mEarlyCompletionExecutor.get();
+    // (Any close time will do for transactions that do not depend on it.)
+    auto const closeTimeOffset = getConsensusTime(state->mValue)
+                                     .next(state->mHeader->ledgerVersion)
+                                     .toApplyTime() -
+                                 getApplyTime(state->mValue);
+    PreparedEarlyCompletion prepared;
+    prepared.state = state;
+    prepared.limits = limits;
+    prepared.selectedAt = early->mSelectedAt;
+    prepared.invalidTxPhases.resize(early->mPhases.size());
+    auto seen = early->mSeen;
+    bool leftoversGiven = false;
+    // The executed ledger's transactions are still in the mempool: a pull
+    // looks past that many more.
+    size_t const stillInMempool = state->mTxHashes->size();
+    TxSetCandidateSource const moreCandidates =
+        [&]() -> std::optional<TxSetCandidateBatch> {
+        if (closeTimeDependent)
+        {
+            return std::nullopt;
+        }
+        if (!leftoversGiven)
+        {
+            leftoversGiven = true;
+            return std::make_optional(
+                TxSetCandidateBatch{early->mLeftovers, false});
+        }
+        if (prepared.mempoolExhausted || prepared.pulls >= MAX_TX_SET_PULLS)
+        {
+            return std::nullopt;
+        }
+        bool full = false;
+        auto fresh = pullNewCandidates(
+            (txSetPullCount() << prepared.pulls) + stillInMempool, seen, full);
+        // What the executed ledger applied is no candidate.
+        fresh.erase(std::remove_if(fresh.begin(), fresh.end(),
+                                   [&](TransactionFrameBasePtr const& tx) {
+                                       return state->mTxHashes->count(
+                                                  tx->getFullHash()) != 0;
+                                   }),
+                    fresh.end());
+        if (dependsOnCloseTime(fresh))
+        {
+            closeTimeDependent = true;
+            return std::nullopt;
+        }
+        ++prepared.pulls;
+        prepared.mempoolExhausted = !full;
+        return std::make_optional(TxSetCandidateBatch{std::move(fresh), true});
+    };
+    std::vector<TxSetPhaseFrame> phases;
+    try
+    {
+        phases = TxSetBuilder::completeSelection(
+            early->mPhases, early->mHadTxNotFittingLane, moreCandidates, mApp,
+            limits, ctx, closeTimeOffset, prepared.invalidTxPhases,
+            prepared.stats, early->mSelectionSeed);
+    }
+    catch (std::exception const& e)
+    {
+        CLOG_WARNING(Herder,
+                     "Completing the TX set for ledger {} during the commit "
+                     "of ledger {} failed: {}",
+                     state->mLedgerSeq + 1, state->mLedgerSeq, e.what());
+        mark("early-prepare-failed");
+        mEarlyPrepareLikely = false;
+        return;
+    }
+    if (closeTimeDependent)
+    {
+        mark("early-prepare-skipped");
+        mEarlyPrepareLikely = false;
+        return;
+    }
+    try
+    {
+        prepared.selection =
+            TxSetBuilder::prepareSelection(phases, mApp, ctx, closeTimeOffset);
+    }
+    catch (std::exception const& e)
+    {
+        // As when the completion at the close makes something that is not a
+        // valid set: nothing of it is proposed, and from now on this node
+        // builds and checks every set in line.
+        CLOG_ERROR(Herder,
+                   "The TX set completed for ledger {} during the commit of "
+                   "ledger {} is not valid: {}",
+                   state->mLedgerSeq + 1, state->mLedgerSeq, e.what());
+        CLOG_ERROR(Herder, "{}", REPORT_INTERNAL_BUG);
+        mark("early-failed");
+        mTxSetSelfCheckFailed = true;
+        return;
+    }
+    mark("early-prepared");
+    mEarlyPrepareLikely = true;
+    mPreparedEarlyCompletion.emplace(std::move(prepared));
+}
+
 std::optional<HerderImpl::PreparedTxSet>
 HerderImpl::completeEarlyTxSet(uint32_t ledgerSeq, ConsensusTime closeTime,
                                bool pushToPeers,
@@ -3800,10 +4073,19 @@ HerderImpl::completeEarlyTxSet(uint32_t ledgerSeq, ConsensusTime closeTime,
     auto& metrics = mApp.getMetrics();
     auto const plan = mEarlyTxSetPlan;
     auto const job = mEarlyTxSet;
+    auto prepared = std::move(mPreparedEarlyCompletion);
+    mPreparedEarlyCompletion.reset();
     // Whatever comes of it, the plan ends here: it was for this build.
     stopEarlyTxSetSelection();
     if (!plan || !plan->planned || mLedgerManager.isApplying())
     {
+        if (prepared)
+        {
+            metrics
+                .NewMeter({"herder", "txset", "early-prepared-discarded"},
+                          "txset")
+                .Mark();
+        }
         return std::nullopt;
     }
     auto mark = [&](char const* name) {
@@ -3824,6 +4106,80 @@ HerderImpl::completeEarlyTxSet(uint32_t ledgerSeq, ConsensusTime closeTime,
         buildsLegacyTxSet(lcl.header.ledgerVersion))
     {
         return discard("the ledger did not close with the value it is for");
+    }
+    if (prepared)
+    {
+        // The selection was completed while the ledger was committed (see
+        // PreparedEarlyCompletion); the job's result went into it. What is
+        // left is the hash of the ledger, if it is the ledger the completion
+        // was made on and a set is still selected within the same limits.
+        if (prepared->state->mLedgerSeq != lcl.header.ledgerSeq ||
+            !(prepared->state->mValue == lcl.header.scpValue) ||
+            !TxSetBuildLimits::forLCL(mApp).sameAs(prepared->limits) ||
+            mTxSetSelfCheckFailed)
+        {
+            mark("early-prepared-discarded");
+            return discard("it was completed on a state that is not this "
+                           "ledger's");
+        }
+        auto timer =
+            metrics.NewTimer({"herder", "txset", "early-complete"}).TimeScope();
+        auto const closeTimeOffset =
+            closeTime.toApplyTime() - getApplyTime(lcl.header.scpValue);
+        TxSetXDRFrameConstPtr txSet;
+        ApplicableTxSetFrameConstPtr applicableTxSet;
+        std::shared_ptr<TxSetSelfCheck const> selfCheck;
+        try
+        {
+            std::tie(txSet, applicableTxSet) =
+                TxSetBuilder::writePreparedSelection(
+                    *prepared->selection, mApp, closeTimeOffset,
+                    [&](TxSetXDRFrameConstPtr const& written) {
+                        handOffTxSet(written, ledgerSeq, pushToPeers);
+                    },
+                    selfCheck);
+        }
+        catch (std::exception const& e)
+        {
+            CLOG_ERROR(Herder,
+                       "Writing the TX set completed during the commit of "
+                       "ledger {} failed: {}",
+                       lcl.header.ledgerSeq, e.what());
+            mark("early-failed");
+            mTxSetSelfCheckFailed = true;
+            return std::nullopt;
+        }
+        timer.Stop();
+        recordTxSetFill(*applicableTxSet,
+                        prepared->mempoolExhausted || prepared->pulls == 0);
+#ifdef BUILD_TESTS
+        overrideBuiltTxSetForTesting(txSet, selfCheck);
+#endif
+        mLastBuiltTxSet = std::make_pair(txSet->getContentsHash(), closeTime);
+        startTxSetSelfCheck(selfCheck, ledgerSeq);
+        validationCacheFor(lcl);
+        mark("early-completed");
+        mark("early-prepared-used");
+        auto const& stats = prepared->stats;
+        metrics.NewMeter({"herder", "txset", "early-removed"}, "tx")
+            .Mark(stats.mRemoved);
+        metrics.NewMeter({"herder", "txset", "early-added"}, "tx")
+            .Mark(stats.mAdded);
+        metrics.NewTimer({"herder", "txset", "early-lead"})
+            .Update(std::chrono::steady_clock::now() - prepared->selectedAt);
+        CLOG_INFO(Herder,
+                  "Wrote the TX set for ledger {} that was completed during "
+                  "the commit of ledger {}: {} selected, {} not valid, {} of "
+                  "{} further candidates added ({} pulls), {} transactions",
+                  ledgerSeq, lcl.header.ledgerSeq, stats.mSelected,
+                  stats.mRemoved, stats.mAdded, stats.mCandidates,
+                  prepared->pulls, txSet->sizeTxTotal());
+        return PreparedTxSet{lcl.hash,
+                             ledgerSeq,
+                             closeTime,
+                             txSet,
+                             std::move(applicableTxSet),
+                             invalidTxsToRemove(prepared->invalidTxPhases)};
     }
     if (!job)
     {
