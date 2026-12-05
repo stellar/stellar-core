@@ -49,7 +49,7 @@ rustup toolchain install "${RUST_TOOLCHAIN_CHANNEL}"
 # overlaps with our own support for sanitizers, but not fatally. Note that this
 # requires --enable-fastdev-unsafe-for-production in order to pass sanitizer
 # flags through to rust and not provoke linking errors.
-"${SRC_DIR}/configure" --enable-fuzz --enable-sdfprefs --enable-fastdev-unsafe-for-production --disable-postgres --enable-ccache
+"${SRC_DIR}/configure" --enable-fuzz --enable-sdfprefs --enable-fastdev-unsafe-for-production --enable-ccache
 make -j $(nproc)
 make -C src fuzz-targets
 if command -v cargo-sweep >/dev/null; then
