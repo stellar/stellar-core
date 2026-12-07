@@ -18,7 +18,7 @@ finishing consensus and externalize values without calling expensive checkValid 
 3. **Non-protocol pipelining.** We "pipeline" stages within a block, and allow leaders to get a head start on tx set construction for block N + 1 before starting
 consensus. Note this is different than earlier pipelining prototypes that did not allow keys to be modified in subsequent ledgers. This design does not put
 any new limitations on block contents.
-4. **Better parallelism within stages.** Implementation is more parallel for various tasks: tx set decode and `checkValid`, tx set construction, and disk writes
+4. **Better parallelism within stages.** Implementation is more parallel for various tasks: tx set decode and `checkValid`, tx set construction, and disk writes.
 
 ## How to read this doc/branch
 
@@ -30,8 +30,8 @@ I would recommend focusing on the high level design and results. In addition to 
 measurements for the individual PR change. I would start with this doc, go to the PR for more info (which should be listed with each design overview), but probably not venture too far into the code itself (AI analysis
 of code is ok, but plz don't read this manually!).
 
-At the end, I give some details of my final results. I'm currently working on redoing som simulations to better highlight the individual contributions of certain features now that I know what the finish line looks like.
-That being said, not all improvements show up in the top line simulations results. For example, erasure coding on it's own shows little overall improvement (I believe
+At the end, I give some details of my final results. I'm currently working on redoing some simulations to better highlight the individual contributions of certain features now that I know what the finish line looks like.
+That being said, not all improvements show up in the top line simulation results. For example, erasure coding on its own shows little overall improvement (I believe
 Graydon saw a similar result when he tried it earlier this year). However, it's absolutely essential for larger network topologies, as otherwise leader nodes become
 bandwidth bound.
 
@@ -50,8 +50,8 @@ This branch builds on that assumption. Validators vote without running `checkVal
 
 The outcome is still one lost slot. The ballot protocol is unchanged and the apply-time verdict is deterministic, so an invalid set cannot fork the network. The leader forfeits its term after a timeout or an empty close, so it cannot halt the network and is bounded to its share of slots. Every invalid set is signed by its leader and retained in history.
 
-**2. Only `EXTERNALIZE` messages must be sent outside a validator's quorum set.**
-A validator owes nodes outside its quorum set the outcome of a slot (`EXTERNALIZE` and the tx set it names) and nothing else. In-flight consensus messages and raw transaction flooding are not shared.
+**2. Only `EXTERNALIZE` messages must be sent outside a validator's transitive quorum set.**
+A validator owes nodes outside its transitive quorum set the outcome of a slot (`EXTERNALIZE` and the tx set it names) and nothing else. In-flight consensus messages and raw transaction flooding are not shared.
 
 This does not affect the auditability of the network: `EXTERNALIZE` messages are signed SCP votes, and a node still externalizes only on a quorum of them under its own slices. Flooded transactions and intermediate SCP traffic would not be actionable for a watcher even if it received them, since no quorum slice depends on it. This filter is **not yet implemented**: the overlay still sends every SCP message to every peer, and the benchmarks ran without non-quorum peers.
 
@@ -77,7 +77,7 @@ it just has not been ported to v2.
 The prototype only supports tier-1 validators. We envision two overlay processes: one for quorum members, which is peer-to-peer and is what is implemented today, and one for non-quorum members, which looks more like a traditional client-server service. This is where the `EXTERNALIZE`-only rule above would be enforced. The split should give both performance and security gains, but it needs more design and measurement work.
 
 **4. Non-performance safety features.**
-Some safety logic has not been implemented. We have thought through security for each proposed design and have a path for each, but have not built all of it. This applies only to safety features we do not expect to affect performance. Anything that does, such as validity checking and signature verification, is implemented in full. The specific gaps are listed under [Known Prototype Gaps](#known-prototype-gaps).
+Some safety logic has not been implemented. We have thought through security for each proposed design and have a path for each, but have not built all of it. This applies only to safety features we do not expect to affect performance. Anything that does, such as validity checking and signature verification, is implemented in full.
 
 ### What Did Not Change
 
@@ -106,7 +106,7 @@ When every validator already knows the leader, nomination has nothing left to de
 This has two direct benefits:
 
 - **Consensus takes 5 message delays instead of 7.** This is beneficial for reducing latency. However, with this design (where execution occurs concurrently
-with consensus), consensus latency is actually not much of a bottleneck. 7 messages did have some block time impact, with 5 message delays, we finish before execution,
+with consensus), consensus latency is actually not much of a bottleneck. 7 message delays did have some block time impact, but with 5 message delays we finish before execution,
 so further optimization would not be useful without optimizing execution further.
 - **One tx set is built per ledger instead of one per validator.** On `master`, every validator builds a tx set at every trigger, and all but the nomination leader's
 are thrown away. Here only a leader candidate builds one. This is a significant gain, as TX set construction itself is expensive, as well as TX queue maintenance. This
@@ -120,7 +120,7 @@ leader list, as in x nodes will maintain TX queues and build a TX set for a give
 If we experience 2 ballot timeouts in a row, we still fall back to a third leader. This leader will have no TX queue or TX set prepared, so it will ballot a skip value or empty set to unstick the block.
 
 It seems like allowing more skip values/empty ledgers to improve latency is a reasonable tradeoff. As block times decrease, the cost of a skipped ledger becomes smaller
-and is almost practically identical to today's nomination timeout in practice. While it seems premature to remove timeouts entirely at this point, it might be worth
+and is almost identical to today's nomination timeout in practice. While it seems premature to remove timeouts entirely at this point, it might be worth
 considering with short block times. This is what Solana has done with the transition to 200 ms blocks.
 
 ### Sending transactions directly to the leader
@@ -192,13 +192,13 @@ latency aware relay paths, which is what Solana does with their "neighborhood" c
 
 Because we know who the leader is, and because we accept that a malicious leader can DOS a slot, there's no added risk in this optimistic push. The relay layout is
 limited to just transitive qset members. Watcher nodes are never involved in transmitting tier 1 information, reducing eclipse danger. Even if we have byzantine transitive
-qset peers, erasure coding allows us liveness against eclipse attacks, slow peers, and offline peers.
+qset peers, erasure coding gives us liveness against eclipse attacks, slow peers, and offline peers.
 
 
 #### Externalize-only pull for watchers (not yet implemented)
 
-The eager push describe above is only for tier 1, watchers do not receive TX sets by the same mechanism. If a node does not receive the eager TX set, after some timeout
-it will request the TX set from it's peers.
+The eager push described above is only for tier 1; watchers do not receive TX sets by the same mechanism. If a node does not receive the eager TX set, after some timeout
+it will request the TX set from its peers.
 
 We envision a second overlay process, separate from the peer-to-peer one that quorum members use among themselves. It works like a traditional web server: a tier-1 organization is the server, and many watchers are its clients. Clients request the `EXTERNALIZE` messages and the tx sets they name from the server and pull them, after the fact and at a slower cadence than consensus. This is the [`EXTERNALIZE`-only assumption](#changes-to-safety-and-liveness-assumptions) above, and it is listed under [assumed features](#assumed-features-not-yet-implemented).
 
@@ -239,7 +239,7 @@ If apply finds that the tx set is invalid, the result is a **null ledger**. A nu
 There is no divergence risk. `checkValid` is deterministic, so every well-behaved validator reaches the same conclusion about an invalid tx set and produces the same null ledger. This depends on `checkValid` staying deterministic, which is already a requirement today. A bug that makes validators disagree in `checkValid` can halt or fork the network on `master` anyway, so this represents no novel risk.
 
 What changes is which of the two a disagreement causes. On `master`, a disagreement in a set-level rule (ordering, surge pricing, limits) happens before the vote. The validators that reject the set refuse to vote for it, and consensus stalls. Here the same disagreement happens after the set has externalized. Some validators produce a null ledger and the others apply the set, so their ledgers diverge.
-This may slightly increase the danger of `checkValid` non-determinism, though in-practice both issues are bad and can cause forks and halts.
+This may slightly increase the danger of `checkValid` non-determinism, though in practice both issues are bad and can cause forks and halts.
 
 A null ledger cannot be used to DOS history archives or `checkValid` itself. A validator still checks XDR validity and size before it votes, so an invalid set that externalizes is well-formed and no larger than a valid one. Validation and history recording cost should
 not exceed that of a valid TX set.
@@ -283,22 +283,22 @@ We will use this to "pipeline" tx set construction work, effectively amortizing 
 
 Note this is a very different form of pipelining than we've experimented with before. The older pipelining experiment applied ledger
 n - 1 while doing consensus on ledger n. This significantly increases e2e TX latency, as a TX must wait two blocks to be finalized.
-It also means that a key can not be modified in subsequent ledgers.
+It also means that a key cannot be modified in subsequent ledgers.
 
 I think our earlier analysis of block times did not take into account just how expensive tx set creation is for significantly large
-tx sets. For this reason, I think protocol based pipeling (my term for the prior experiment) is fundamentally flawed and reduces performance possible overall.
+tx sets. For this reason, I think protocol based pipelining (my term for the prior experiment) is fundamentally flawed and reduces performance possible overall.
 
 ### Diagram of the stages of a block
 
-How to read the diagrams: time runs left to right, and each row shows the work done for one ledger. A bar drawn with `=====` is on the critical path: the next ledger cannot start until it finishes, so making it longer makes the block time longer. A bar drawn with `.....` runs in the background at the same time as the `=====` bars above or below it, and does not add to the block time as long as it finishes before it's corresponding critical "blocking" task.
+How to read the diagrams: time runs left to right, and each row shows the work done for one ledger. A bar drawn with `=====` is on the critical path: the next ledger cannot start until it finishes, so making it longer makes the block time longer. A bar drawn with `.....` runs in the background at the same time as the `=====` bars above or below it, and does not add to the block time as long as it finishes before its corresponding critical "blocking" task.
 
 #### stellar-core v1
 
 Today, we only have effectively one ledger in flight. We don't start building the TX set for ledger N until the trigger timer for that
 ledger fires. After the build, we send and validate the TX set.
 
-**Key observation** We do currently have background TX set fetching, where nomination and up to the vote to prepare do not require the TX set. However, a validator must still receive and validate the TX set before it votes to commit, and we still have significant bottlenecks. First, consensus still blocks on tx set build, which starts when the block timer fires. Next, tx set dissemination
-and checkValid is still so expensive that we are latency bound on checkValid, not consensus, even with parallel processing. Also note that
+**Key observation:** We do currently have background TX set fetching, where nomination and up to the vote to prepare do not require the TX set. However, a validator must still receive and validate the TX set before it votes to commit, and we still have significant bottlenecks. First, consensus still blocks on tx set build, which starts when the block timer fires. Next, tx set dissemination
+and checkValid are still so expensive that we are latency bound on checkValid, not consensus, even with parallel processing. Also note that
 all nodes must maintain TX queues and do tx set construction work, even if they are not going to be leader.
 
 In the diagram, `prepare` and `commit vote` are the two halves of the ballot. The gap between them is the commit vote waiting for the tx set to be fetched and to pass `checkValid`.
@@ -312,10 +312,11 @@ ledger N+1                                                                      
 ```
 
 #### stellar-core v2
+
 Two ledgers are in progress at any moment: one going through consensus, execution and commit, and the next one being built by its leader.
 
 - While ledger `N` is in consensus, the leader of `N+1` selects candidate transactions for `N+1`.
-- While `N` commits, that leader finalizes the tx set (as in checks in execution of N has invalidated any TXs)
+- While `N` commits, that leader finalizes the tx set (as in, checks whether execution of `N` has invalidated any TXs).
 - Once `N` has committed, the leader pushes the set, and consensus on `N+1` starts at the next trigger.
 
 The only work left on the critical path of a block is consensus and the commit. Building the tx set, `checkValid` and execution all run alongside them. `checkValid` no longer comes before consensus: validators vote as soon as they hold the set, and `checkValid` runs with execution, during consensus. A set that fails it produces a null ledger.
@@ -359,7 +360,7 @@ are still committing.
 
 #### Thread Map
 
-Crucially, stages have different resource bounds. Consensus is network bound, checkValid/excution is bound to parallel CPU cores, and commit is disk bound. We can leverage this to have high levels of parallelism with little effective thread contention.
+Crucially, stages have different resource bounds. Consensus is network bound, checkValid/execution is bound to parallel CPU cores, and commit is disk bound. We can leverage this to have high levels of parallelism with little effective thread contention.
 
 
 | Thread | Before trigger `N` (after `N-1` commits) | Consensus `N` (trigger `N` to externalize `N`) | Commit `N` (externalize `N` onward) |
@@ -388,10 +389,10 @@ This maintains our assumption that a node can only DOS one slot, and not its ent
 
 With a term in place, the leader builds the tx set for ledger `N+1` in two steps that overlap with ledger `N` ([#5505](https://github.com/stellar/stellar-core/pull/5505), [#5511](https://github.com/stellar/stellar-core/pull/5511)):
 
-1. **Select TXs for `N+1` during `N`** The leader picks candidate transactions for `N+1` from its queue on background threads while `N` runs consensus and is applied. `N` has not been committed yet, so the leader cannot check candidates against `N`'s real result. Instead, we use the state from `N-1` and the tx set from `N` to make educated guesses
+1. **Select TXs for `N+1` during `N`.** The leader picks candidate transactions for `N+1` from its queue on background threads while `N` runs consensus and is applied. `N` has not been committed yet, so the leader cannot check candidates against `N`'s real result. Instead, we use the state from `N-1` and the tx set from `N` to make educated guesses
 for TXs that will be valid. These heuristics can be tweaked, but in the experiment I use the following:
-   - **Omit obviously applied TXs** Any TX hash already in `N`'s set is not a candidate for `N+1`.
-   - **Assume Sequence number consumption** A transaction consumes its sequence number whether it succeeds or fails, so each source account in `N`'s set is assumed to end at the highest sequence number the set uses for it.
+   - **Omit obviously applied TXs.** Any TX hash already in `N`'s set is not a candidate for `N+1`.
+   - **Assume sequence number consumption.** A transaction consumes its sequence number whether it succeeds or fails, so each source account in `N`'s set is assumed to end at the highest sequence number the set uses for it.
    - **Fees.** Each fee-paying account in `N`'s set is assumed to be charged the full fee its transactions bid. That is an upper bound on what `N` really charges, so the balance used for the check is never too high.
 
    The prediction covers accounts only. It does not guess at anything else `N` changes, such as a payment that drains an account or a contract's state. That is what the finalization step is for.
@@ -399,7 +400,7 @@ for TXs that will be valid. These heuristics can be tweaked, but in the experime
 
 When `N` finishes committing, the only thing left is to stamp the set with `N`'s ledger hash and push it. This is the `select candidate txs` and `finalize tx set` pair in the diagram. None of the early work is trusted. Every validator, the leader included, still runs `checkValid` on the final set at apply. If `N` closes with a different value than the leader expected, the leader throws the early work away and builds from scratch.
 
-**Performance Gains** The work that early selection takes off the critical path is primarily signature verification, which warms the signature cache, and the work of decoding candidates and packing them into a tx set. The finalization step is still expensive. We re-validate every selected transaction and add the ones that arrived after the selection. But it hits the warm cache and starts from a tx set that is mostly packed, which still represents a lot of savings. In one run at 8,000 TPS, the signature checks done inside the leader's build fell by about 93%, and the leader's effective cost to create the TX set fell by about 33%.
+**Performance gains.** The work that early selection takes off the critical path is primarily signature verification, which warms the signature cache, and the work of decoding candidates and packing them into a tx set. The finalization step is still expensive. We re-validate every selected transaction and add the ones that arrived after the selection. But it hits the warm cache and starts from a tx set that is mostly packed, which still represents a lot of savings. In one run at 8,000 TPS, the signature checks done inside the leader's build fell by about 93%, and the leader's effective cost to create the TX set fell by about 33%.
 
 ##### Impact on end-to-end latency
 
@@ -494,7 +495,7 @@ block time.
 |---|---|
 | Median block time | 810 ms |
 | Block time p75 / p99 (median over nodes) | 876 ms / 1,060 ms |
-| Payments included and applied | All, No failures and no drops |
+| Payments included and applied | All. No failures and no drops |
 | Payments per ledger | 8,338 |
 | Other checks | All nodes in sync, no fork, no restarts |
 
@@ -565,19 +566,19 @@ Every run in the series that passed its checks, on the largest network each PR w
 
 ### Configuration Reference
 
-Here are a set of config flags that have been added as part of these experiments, and their values we set for performance tests.
+Here is a set of config flags that have been added as part of these experiments, and the values we set for performance tests.
 
 Unconditional on this branch: scheduled leader rounds and 5-ledger terms, leader-only block building, the Rust QUIC overlay, leader tx-set push, and the execute/commit split.
 
 | Gate / Setting | Used in this run | Controls |
 |---|---|---|
-| `EXPERIMENTAL_SPECULATIVE_LEDGER_APPLY` | `true` | Execute next ledger during ballot; commit at externalize |
-| `EXPERIMENTAL_EARLY_TX_SET_SELECTION` | `true` | Select next leader's tx set during current ballot |
-| `EXPERIMENTAL_COMPLETE_TX_SET_DURING_COMMIT` | `true` (default `false`) | Complete early tx set on `ExecutedLedgerState` while committing previous ledger |
+| `EXPERIMENTAL_SPECULATIVE_LEDGER_APPLY` | `true` | Execute next ledger during consensus; commit at externalize |
+| `EXPERIMENTAL_EARLY_TX_SET_SELECTION` | `true` | Select next leader's tx set during consensus on the current ledger |
+| `EXPERIMENTAL_COMPLETE_TX_SET_DURING_COMMIT` | `true` (default `false`) | Finalize the early tx set on `ExecutedLedgerState` while committing the previous ledger |
 | `TX_FLOOD_TARGET_LEADERS` | `2` | Upcoming round leaders receiving direct tx bodies (`0` = all validators in schedule) |
 | `TX_FLOOD_LEGACY_ADVERTS` | `false` | Revert to legacy INV/GETDATA tx flooding |
 | `EXPERIMENTAL_TX_SET_TREE` | `"coded"` (default `"off"`) | Tx-set push mode: `off`, `star`, `hash`, `rtt`, or `coded` (Reed-Solomon) |
-| `EXPERIMENTAL_TX_SET_TREE_FANOUT` | `0` | Spanning-tree fanout (`0` = minimum 2-hop fanout) |
+| `EXPERIMENTAL_TX_SET_TREE_FANOUT` | `0` | Fanout of the `hash` and `rtt` push modes (`0` = minimum 2-hop fanout); not used by `coded` |
 | `EXPERIMENTAL_SHARDED_TOP_BUCKET` | `8` (default `0`) | Shards per key group for `LtHash16` level-0 bucket (`0` = off; rejected on pubnet) |
 | `BATCH_EXECUTOR_TASKS` | `0` | Worker tasks for parallel validation/decode (`0` = physical cores - 1) |
 | `DISABLE_TX_META_FOR_TESTING` | `true` (default `false`) | Transaction meta is not produced |
@@ -609,7 +610,7 @@ Unconditional on this branch: scheduled leader rounds and 5-ledger terms, leader
 | Early tx-set selection, and the leader's head start on execution | [#5505](https://github.com/stellar/stellar-core/pull/5505) |
 | Erasure-coded tx-set delivery through relays | [#5506](https://github.com/stellar/stellar-core/pull/5506) |
 | Sharded level-0 bucket list (`LtHash16`) | [#5510](https://github.com/stellar/stellar-core/pull/5510) |
-| Completion during commit and apply-path optimizations | [#5511](https://github.com/stellar/stellar-core/pull/5511) |
+| Tx-set finalization during commit, and apply-path optimizations | [#5511](https://github.com/stellar/stellar-core/pull/5511) |
 
 Overlay internals are documented in [`docs/RUST_OVERLAY_DESIGN.md`](./docs/RUST_OVERLAY_DESIGN.md) and [`docs/rust-overlay/`](./docs/rust-overlay). Build instructions are unchanged from `master`; see [`INSTALL.md`](./INSTALL.md).
 
