@@ -102,7 +102,7 @@ tests to slow down too much while still improving CI _build time_.
 
 ### "Next" protocol
 
-Configuring with `--enable-next-protocol-unsafe-for-production`
+Configuring with `--enable-next-protocol-version-unsafe-for-production`
 turns on a bunch of static ifdef-style (and in rust, cfg-style)
 conditional compilation guards for work-in-progress protocols.
 
