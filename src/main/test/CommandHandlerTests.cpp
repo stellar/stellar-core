@@ -326,6 +326,21 @@ TEST_CASE("manualclose", "[commandhandler]")
         REQUIRE(lastCloseTime() >= minimumExpectedNewCloseTime);
     }
 
+    SECTION("manual close with no parameters rounds fractional virtual time up")
+    {
+        auto const fractionalVirtualTime =
+            VirtualClock::from_time_t(
+                VirtualClock::to_time_t(std::chrono::system_clock::now()) + 1) +
+            std::chrono::milliseconds(200);
+        clock.setCurrentVirtualTime(fractionalVirtualTime);
+
+        std::string retStr;
+        auto const expectedNewLedgerSeq = lastLedgerNum() + 1;
+        submitClose(noLedgerSeq, noCloseTime, retStr);
+        REQUIRE(lastLedgerNum() == expectedNewLedgerSeq);
+        REQUIRE(clock.system_now() >= fractionalVirtualTime);
+    }
+
     SECTION("manual close with explicit sequence number parameter sets new "
             "sequence number and increases close time")
     {
