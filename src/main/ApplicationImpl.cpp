@@ -1114,7 +1114,15 @@ ApplicationImpl::setManualCloseVirtualTime(
         getApplyTime(
             getLedgerManager().getLastClosedLedgerHeader().header.scpValue)
             .timePoint();
-    TimePoint const now = VirtualClock::to_time_t(getClock().system_now());
+    // Round the (possibly fractional) virtual "now" up to a whole second, so
+    // that the close time chosen below is never earlier than the clock's
+    // current virtual time (setCurrentVirtualTime requires monotonicity).
+    auto const sysNow = getClock().system_now();
+    TimePoint now = VirtualClock::to_time_t(sysNow);
+    if (VirtualClock::from_time_t(now) < sysNow)
+    {
+        ++now;
+    }
     TimePoint nextCloseTime = std::max(now, lastCloseTime + 1);
 
     TimePoint const maxCloseTime = firstSecondOfYear2200GMT;
