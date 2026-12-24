@@ -724,7 +724,7 @@ enabled by specifying a port via the HTTP_QUERY_PORT config setting.
   A POST request with the following body:<br>
 
   ```
-  ledgerSeq=NUM&k=Base64&k=Base64...
+  ledgerSeq=NUM&key=Base64&key=Base64...
   ```
 - `ledgerSeq`: An optional parameter, specifying the ledger snapshot to base the query on.
   If the specified ledger is not available, a 404 error will be returned with "Ledger not found\n" message.
