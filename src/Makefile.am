@@ -44,6 +44,7 @@ CARGO_FEATURE_TRACY += --features tracy-client/enable
 CARGO_FEATURE_TRACY += --features tracy-client/ondemand
 CARGO_FEATURE_TRACY += --features tracy-client/delayed-init
 CARGO_FEATURE_TRACY += --features tracy-client/system-tracing
+CARGO_FEATURE_TRACY += --features tracy-client/context-switch-tracing
 CARGO_FEATURE_TRACY += --features tracy-client/sampling
 CARGO_FEATURE_TRACY += --features tracy-client/code-transfer
 CARGO_FEATURE_TRACY += --features tracy-client/timer-fallback

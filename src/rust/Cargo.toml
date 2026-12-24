@@ -50,6 +50,7 @@ tracy-client = { version = "=0.17.0", features = [
     "ondemand",
     "delayed-init",
     "system-tracing",
+    "context-switch-tracing",
     "sampling",
     "code-transfer",
     "timer-fallback",
